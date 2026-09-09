@@ -267,5 +267,5 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   chrome.storage.onChanged.addListener(() => refresh());
   await refresh();
-  setInterval(refresh, 2000);
+  // setInterval removed — storage.onChanged handles live updates
 });

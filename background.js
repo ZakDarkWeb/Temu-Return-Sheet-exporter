@@ -66,6 +66,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         chrome.storage.local.set({ history: message.id ? history.filter(h => h.id !== message.id) : [] }));
       return;
     case 'SAVE_SETTINGS':
+      // kept for external callers; popup.js saves directly via chrome.storage.local
       chrome.storage.local.set({ settings: message.settings });
       return;
   }
@@ -95,6 +96,22 @@ async function buildExcel({ historyId } = {}) {
     ws['!cols'] = cols.map(c => ({ wch: WIDTHS[HEADERS.indexOf(c)] }));
     ws['!autofilter'] = { ref: `A1:${XLSX.utils.encode_col(cols.length - 1)}${rows.length + 1}` };
     ws['!freeze'] = { xSplit: 0, ySplit: 1 };
+    // ── Summary row at the bottom ──────────────────────────────────────────
+    // Note: autofilter intentionally stops before summary row so filters don't hide it
+    ws['!autofilter'] = { ref: `A1:${XLSX.utils.encode_col(cols.length - 1)}${rows.length + 1}` };
+    const numCols = ['Amount Requested', 'Amount Refunded', 'Revenue Deduction'];
+    const sumRow = Object.fromEntries(cols.map(c => {
+      if (c === 'Order ID') return [c, `TOTAL: ${rows.length} returns`];
+      if (numCols.includes(c)) {
+        const total = rows.reduce((a, r) => {
+          const n = parseFloat(String(r[c] || '').replace(/[^0-9.-]/g, ''));
+          return a + (isNaN(n) ? 0 : n);
+        }, 0);
+        return [c, total > 0 ? `$${total.toFixed(2)}` : '-'];
+      }
+      return [c, ''];
+    }));
+    XLSX.utils.sheet_add_json(ws, [sumRow], { header: cols, skipHeader: true, origin: -1 });
     XLSX.utils.book_append_sheet(wb, ws, 'Returns');
     return { base64: XLSX.write(wb, { bookType: 'xlsx', type: 'base64' }), count: rows.length };
   } catch (e) {
@@ -135,8 +152,17 @@ async function waitForDetailContent(tabId, maxMs = 25000) {
     try {
       const res = await chrome.scripting.executeScript({
         target: { tabId },
-        func: () => !!(document.querySelector('div._3Lo0nKQS') || /Return ID:\s*PO-/.test(document.body?.innerText || ''))
-                 && !!document.querySelector('table.TB_tableWrapper_123 tbody tr')
+        func: () => {
+          // 1) URL has ?parent_after_sales_sn=PO-xxx — fastest check
+          if (/[?&]parent_after_sales_sn=PO-/.test(location.search)) {
+            // still wait for the item table to render
+            return !!document.querySelector('table.TB_tableWrapper_123 tbody tr');
+          }
+          // 2) hashed class fallback (div._3Lo0nKQS = "Return ID: PO-..." header)
+          return !!(document.querySelector('div._3Lo0nKQS') ||
+                    /Return ID:\s*PO-/.test(document.body?.innerText || ''))
+                 && !!document.querySelector('table.TB_tableWrapper_123 tbody tr');
+        }
       });
       if (res[0]?.result) { await sleep(1500); return true; }
     } catch (_) {}
@@ -247,21 +273,26 @@ async function startExtraction(tabId, scope, customItems, range) {
           if (row['Return ID'] === '-') row['Return ID'] = item.returnId;
           if (row['Order ID'] === '-') row['Order ID'] = item.orderId;
           const products = row.__items || [];
-          delete row.__debug; delete row.__items;
+          delete row.__items; // __debug removed — no longer stored
           const rows = (await chrome.storage.session.get('scrapedRows')).scrapedRows || [];
-          rows.push(row);
-          // Extra products of the same return → their own rows: IDs repeated, prices left blank
-          for (const p of products.slice(1)) {
-            rows.push({
-              'Order ID': row['Order ID'], 'Buyer Name': row['Buyer Name'], 'Return ID': row['Return ID'],
-              'Product Title': p.title, 'Reason for Request': p.reason, 'Buyer Comment': p.comment,
-              'Refund Status': p.refundStatus,
-              'Return Method': '', 'Status Note': '', 'Revenue Deduction': '', 'Amount Requested': '', 'Amount Refunded': '',
-              'Received Status': '', 'Return Address': '', 'Tracking': '', 'Order Date': '', 'Requested Date': '', 'Completed Date': ''
-            });
+          // ── Duplicate detection ───────────────────────────────────────────
+          if (rows.some(r => r['Return ID'] === row['Return ID'])) {
+            await log(`${item.returnId}: duplicate — already exported, skipped.`, 'system');
+          } else {
+            rows.push(row);
+            // Extra products of the same return → their own rows: IDs repeated, prices left blank
+            for (const p of products.slice(1)) {
+              rows.push({
+                'Order ID': row['Order ID'], 'Buyer Name': row['Buyer Name'], 'Return ID': row['Return ID'],
+                'Product Title': p.title, 'Reason for Request': p.reason, 'Buyer Comment': p.comment,
+                'Refund Status': p.refundStatus,
+                'Return Method': '', 'Status Note': '', 'Revenue Deduction': '', 'Amount Requested': '', 'Amount Refunded': '',
+                'Received Status': '', 'Return Address': '', 'Tracking': '', 'Order Date': '', 'Requested Date': '', 'Completed Date': ''
+              });
+            }
+            await chrome.storage.session.set({ scrapedRows: rows });
+            await log(`${item.returnId} · ${products.length > 1 ? products.length + ' products · ' : ''}${row['Reason for Request']} · ${row['Refund Status']}`, 'info');
           }
-          await chrome.storage.session.set({ scrapedRows: rows });
-          await log(`${item.returnId} · ${products.length > 1 ? products.length + ' products · ' : ''}${row['Reason for Request']} · ${row['Refund Status']}`, 'info');
         } else {
           await log(`${item.returnId}: page gave no data`, 'error');
         }
@@ -313,145 +344,210 @@ function extractReturnIdsFromList() {
   return items;
 }
 
-// ─── Detail Page Scraper (written against the real Temu return-details DOM) ──
+// ─── Detail Page Scraper ─────────────────────────────────────────────────────
+// All selectors verified against live Temu DOM (Sep 2026).
+// Primary strategy: URL search params (100% stable, no CSS hashing).
+// Secondary: confirmed hashed class selectors.
+// Tertiary: innerText regex (survive future CSS renames).
 function extractReturnDetails() {
   const txt = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\s+/g, ' ').trim();
-  const q = (sel, root = document) => txt(root.querySelector(sel)) || '-';
-  const pt = (document.body?.innerText || '').replace(/\r/g, '');
+  const q   = (sel, root = document) => txt(root.querySelector(sel)) || '-';
+  const pt  = (document.body?.innerText || '').replace(/\r/g, '');
 
-  // Header
-  const returnId = (q('div._3Lo0nKQS').match(/PO-\d{3}-\d+-D\d{2}/) || pt.match(/PO-\d{3}-\d{17,20}-D\d{2}/) || [])[0] || '-';
-  const orderId  = q('span._3EaTbW9P') !== '-' ? q('span._3EaTbW9P') : ((pt.match(/Order ID:\s*(PO-\d{3}-\d+)/) || [])[1] || '-');
-  const buyerName = (q('span._1l6BjFzu') !== '-' ? q('span._1l6BjFzu') : ((pt.match(/Buyer name:\s*(\S+)/) || [])[1] || '-')).replace(/[)\]，,;:]+$/, '');
+  // ── Return ID & Order ID from URL (most stable — these are query params) ───
+  const params = new URLSearchParams(window.location.search);
+  const returnId = params.get('parent_after_sales_sn')
+    || (q('div._3Lo0nKQS').match(/PO-\d{3}-\d{14,20}-D\d{2}/) || [])[0]
+    || (pt.match(/PO-\d{3}-\d{14,20}-D\d{2}/) || [])[0]
+    || '-';
+  const orderId = params.get('parent_order_sn')
+    || q('span._3EaTbW9P')   // <span class="_3EaTbW9P ...">PO-211-...</span>
+    || ((pt.match(/Order ID:\s*(PO-\d{3}-\d+)/) || [])[1])
+    || '-';
 
-  // Dates (label/value pairs)
+  // ── Buyer name ───────────────────────────────────────────────────────────────
+  // DOM: <span class="_1l6BjFzu">dr***ds</span>
+  const buyerName = (q('span._1l6BjFzu') !== '-' ? q('span._1l6BjFzu')
+    : ((pt.match(/Buyer name:\s*(\S+)/) || [])[1] || '-')).replace(/[)\]，,;:]+$/, '');
+
+  // ── Dates (div._1hQoQYzJ children; label=div._1c2yFmcg, value=div._1z0oYgS0) ─
+  // DOM confirmed: "Order date", "Requested date", "Completed date"
   const dates = {};
   document.querySelectorAll('div._1hQoQYzJ > div').forEach(p => {
     const l = txt(p.querySelector('div._1c2yFmcg')).toLowerCase();
     const v = txt(p.querySelector('div._1z0oYgS0')) || '-';
-    if (l.startsWith('order')) dates.order = v;
-    else if (l.startsWith('req')) dates.requested = v;
-    else if (l.startsWith('com')) dates.completed = v;
+    if      (l.includes('order'))     dates.order     = v;
+    else if (l.includes('request'))   dates.requested = v;
+    else if (l.includes('complet'))   dates.completed = v;
   });
 
-  // Return method: badge "Returnless refund" OR "Return method" row in Return information
+  // ── Return method ─────────────────────────────────────────────────────────────
+  // List page badge: div._260PgGaG → "Returnless refund"
+  // Detail info row: div._gdkIVj9g with label div._cqeFj77Z "Return method", value div._3ACEwTIM
   let returnMethod = '-';
   const badge = document.querySelector('div._260PgGaG');
-  if (badge) returnMethod = txt(badge.firstChild) || txt(badge);
-  if (returnMethod === '-' || !returnMethod) {
+  if (badge) returnMethod = txt(badge.firstElementChild) || txt(badge);
+  if (!returnMethod || returnMethod === '-') {
     for (const blk of document.querySelectorAll('div._gdkIVj9g')) {
-      if (/^Return method/i.test(txt(blk.querySelector('div._cqeFj77Z')))) { returnMethod = q('div._3ACEwTIM', blk); break; }
+      if (/^Return method/i.test(txt(blk.querySelector('div._cqeFj77Z')))) {
+        returnMethod = q('div._3ACEwTIM', blk); break;
+      }
     }
   }
-  if (returnMethod === '-') { const m = pt.match(/Return method\s*\n([^\n]+)/i); if (m) returnMethod = m[1].trim(); }
+  if (!returnMethod || returnMethod === '-') {
+    const m = pt.match(/Return method[\s\S]{0,30}?\n([^\n]+)/i);
+    if (m) returnMethod = m[1].trim();
+  }
 
-  // Return address + tracking
+  // ── Return address & tracking ─────────────────────────────────────────────────
+  // DOM: div._1KkV38FI (special address block) OR search by label "Return address"
+  //      Recipient name: div._3lQkcl05 | address lines: div._26c0Qzz8
   let returnAddress = '-', tracking = '-';
   const addrBlk = document.querySelector('div._1KkV38FI') ||
-    [...document.querySelectorAll('div._gdkIVj9g')].find(b => /^Return address/i.test(txt(b.querySelector('div._cqeFj77Z'))));
+    [...document.querySelectorAll('div._gdkIVj9g')].find(b =>
+      /^Return address/i.test(txt(b.querySelector('div._cqeFj77Z'))));
   if (addrBlk) {
     const name = txt(addrBlk.querySelector('div._3lQkcl05'));
     const addr = txt(addrBlk.querySelector('div._26c0Qzz8'));
     returnAddress = [name, addr].filter(Boolean).join(', ') || '-';
   }
   if (returnAddress === '-') {
-    const m = pt.match(/Return address\s*\n([\s\S]*?)(?=\nReturn tracking|\nReturn shipping|\nItem details|$)/i);
+    const m = pt.match(/Return address[\s\S]{0,10}?\n([\s\S]*?)(?=\nReturn tracking|\nReturn shipping|\nItem details|\n\n|$)/i);
     if (m) returnAddress = m[1].split('\n').map(s => s.trim()).filter(Boolean).join(', ');
   }
-  const trk = (q('span._WbpfCisM') !== '-' ? q('span._WbpfCisM') : pt).match(/Courier:\s*([^,\n]+),\s*Tracking number:\s*(\S+)/i);
-  if (trk) tracking = `${trk[1].trim()} ${trk[2]}`;
+  // Tracking: span._WbpfCisM contains "Courier: UPS, Tracking number: 1Z..."
+  const trkEl = document.querySelector('span._WbpfCisM');
+  if (trkEl) {
+    const trkTxt = txt(trkEl);
+    const trk = trkTxt.match(/Courier:\s*([^,]+),\s*Tracking number:\s*(\S+)/i);
+    if (trk) tracking = `${trk[1].trim()} ${trk[2]}`;
+    else if (trkTxt.length > 4) tracking = trkTxt; // raw fallback
+  } else {
+    const trk = pt.match(/Courier:\s*([^,\n]+),\s*Tracking number:\s*(\S+)/i);
+    if (trk) tracking = `${trk[1].trim()} ${trk[2]}`;
+  }
 
-  // Item table — one entry per product row; cells mapped by header text
-  // (column count differs: 5 for returnless refund, 6 for physical return)
+  // ── Item table ───────────────────────────────────────────────────────────────
+  // table.TB_tableWrapper_123 (class is stable — it's a component class, not hashed)
+  // thead th → "Item", "Reason for request", "Amount request to refund",
+  //             "Amount refund to buyer", "Revenue deduction", "Refund status"
+  // Item td:  div._3UIuUj8t (title) | div._1PEruwXl (variant)
+  // Reason td: div._2ThunTEf (reason) | div._2TjxgpAE (comment, prefixed "Comment: ")
+  // Amount td: div._2qDIeIQa
+  // Refund status td: div._2IhoDkKp (inner text)
   const table = document.querySelector('table.TB_tableWrapper_123');
   const items = [];
   if (table) {
     const heads = [...table.querySelectorAll('thead th')].map(th => txt(th).toLowerCase());
     const col = re => heads.findIndex(h => re.test(h));
     for (const tr of table.querySelectorAll('tbody tr')) {
-      const tds = [...tr.querySelectorAll('td')];
+      const tds  = [...tr.querySelectorAll('td')];
       const cell = re => { const i = col(re); return i >= 0 ? tds[i] : null; };
       const it = {};
       const itemTd = cell(/^item/);
-      it.title = itemTd ? q('div._3UIuUj8t', itemTd) : '-';
+      it.title   = itemTd ? q('div._3UIuUj8t', itemTd) : '-';
       it.variant = itemTd ? q('div._1PEruwXl', itemTd) : '-';
-      it.sku = itemTd ? (txt(itemTd).match(/SKU ID:\s*(\d+)/) || [])[1] || '-' : '-';
-      const rTd = cell(/^reason/);
-      it.reason = rTd ? (q('div._2ThunTEf', rTd) !== '-' ? q('div._2ThunTEf', rTd) : txt(rTd)) : '-';
+      it.sku     = itemTd ? (txt(itemTd).match(/SKU ID:\s*(\d+)/) || [])[1] || '-' : '-';
+      const rTd   = cell(/^reason/);
+      it.reason  = rTd ? (q('div._2ThunTEf', rTd) !== '-' ? q('div._2ThunTEf', rTd) : txt(rTd)) : '-';
       it.comment = rTd ? q('div._2TjxgpAE', rTd).replace(/^Comment:\s*/i, '') : '-';
-      it.amtRequested = cell(/amount request/) ? q('._2qDIeIQa', cell(/amount request/)) : '-';
-      it.amtRefunded  = cell(/amount refund to buyer/) ? q('._2qDIeIQa', cell(/amount refund to buyer/)) : '-';
-      it.revenueTable = cell(/revenue deduction/) ? q('._2qDIeIQa', cell(/revenue deduction/)) : '-';
-      it.refundStatus = cell(/refund status/) ? txt(cell(/refund status/)) || '-' : '-';
+      const aqTd = cell(/amount request/);
+      it.amtRequested = aqTd ? q('div._2qDIeIQa,span._2qDIeIQa', aqTd) : '-';
+      const abTd = cell(/amount refund to buyer/);
+      it.amtRefunded  = abTd ? q('div._2qDIeIQa,span._2qDIeIQa', abTd) : '-';
+      const rvTd = cell(/revenue deduction/);
+      it.revenueTable = rvTd ? q('div._2qDIeIQa,span._2qDIeIQa', rvTd) : '-';
+      const rsTd = cell(/refund status/);
+      // div._2IhoDkKp wraps "Not refunded yet", "Fully refunded", etc.
+      it.refundStatus = rsTd ? (q('div._2IhoDkKp', rsTd) !== '-' ? q('div._2IhoDkKp', rsTd) : txt(rsTd)) : '-';
       if (it.title !== '-' || it.reason !== '-') items.push(it);
     }
   }
   if (!items.length) items.push({ title: '-', variant: '-', sku: '-', reason: '-', comment: '-', amtRequested: '-', amtRefunded: '-', revenueTable: '-', refundStatus: '-' });
+
   const first = items[0];
-  let productTitle = first.title, reason = first.reason, refundStatus = first.refundStatus;
-  var amtRequested = first.amtRequested, amtRefunded = first.amtRefunded, revenueTable = first.revenueTable;
+  let productTitle  = first.title,     reason      = first.reason;
+  let refundStatus  = first.refundStatus;
+  const amtRequested = first.amtRequested, amtRefunded = first.amtRefunded, revenueTable = first.revenueTable;
+
+  // Fallbacks for title/reason when table cell is empty
   if (!productTitle || productTitle === '-') productTitle = q('div._3UIuUj8t');
   if (!reason || reason === '-') reason = q('div._2ThunTEf');
   if (!reason || reason === '-') {
+    // After-sale history section: div._7Njbp-Ie rows with label div._1yBuB1Y2 / value div._3pzcFMPu
     for (const row of document.querySelectorAll('div._7Njbp-Ie')) {
-      if (/reason for request/i.test(txt(row.querySelector('div._1yBuB1Y2')))) { reason = q('div._3pzcFMPu', row); break; }
+      if (/reason for request/i.test(txt(row.querySelector('div._1yBuB1Y2')))) {
+        reason = q('div._3pzcFMPu', row); break;
+      }
     }
   }
   if (!refundStatus || refundStatus === '-') refundStatus = q('div._2IhoDkKp');
-  // Header badge: short text like "Fully refunded automatically" → part of status;
-  // long notices like "Wait for the buyer to ship…" → separate Status Note column
+
+  // ── Status header badge & status note ────────────────────────────────────────
+  // div._11E8sDXl = short badge like "Fully refunded automatically" (only present for some states)
+  // span._1j6IPwAx = longer notice text → goes to Status Note column
   let statusNote = '-';
   const headerStatus = q('div._11E8sDXl');
   if (headerStatus !== '-') {
-    if (headerStatus.length <= 45 && !/[.!]/.test(headerStatus)) {
-      if (refundStatus && refundStatus !== '-' && refundStatus !== headerStatus) refundStatus = `${headerStatus} (${refundStatus})`;
-      else refundStatus = headerStatus;
-    } else statusNote = headerStatus;
+    if (headerStatus.length <= 50 && !/[.!]/.test(headerStatus)) {
+      refundStatus = (refundStatus && refundStatus !== '-' && refundStatus !== headerStatus)
+        ? `${headerStatus} (${refundStatus})` : headerStatus;
+    } else {
+      statusNote = headerStatus;
+    }
   }
-  if (statusNote === '-') { const n = q('span._1j6IPwAx'); if (n !== '-') statusNote = n; }
+  if (statusNote === '-') {
+    const n = q('span._1j6IPwAx');
+    if (n !== '-') statusNote = n;
+  }
 
-  // Revenue deduction: Refund summary row first, table column as fallback
+  // ── Revenue deduction: refund summary row first, then table cell ─────────────
+  // div._16dQuNGB div._3cGMljUG — only present after a refund is processed
   let revenueDeduction = q('div._16dQuNGB div._3cGMljUG');
   if (revenueDeduction === '-') revenueDeduction = revenueTable || '-';
 
-  // Received status from after-sale timeline
+  // ── Received status: after-sale timeline div._1CEOtaS8 entries ───────────────
+  // Timeline: "Returned package received", "package has been sent", etc.
   let receivedStatus = '-';
   const events = [...document.querySelectorAll('div._1CEOtaS8')].map(txt);
   const hasEv = re => events.some(e => re.test(e)) || re.test(pt);
-  if (hasEv(/Returned package received/i))          receivedStatus = 'Item Received';
-  else if (hasEv(/package has been sent/i))         receivedStatus = 'Package Sent';
-  else if (hasEv(/issued a (full|partial )?refund/i)) receivedStatus = 'Refund Issued';
-  else if (hasEv(/Waiting for your response/i))     receivedStatus = 'Waiting for Response';
-  else if (hasEv(/Buyer requests a return/i))       receivedStatus = 'Requested';
+  if      (hasEv(/Returned package received/i))           receivedStatus = 'Item Received';
+  else if (hasEv(/package has been sent/i))               receivedStatus = 'Package Sent';
+  else if (hasEv(/issued a (?:full|partial )?refund/i))   receivedStatus = 'Refund Issued';
+  else if (hasEv(/Waiting for your response/i))           receivedStatus = 'Waiting for Response';
+  else if (hasEv(/Buyer requests? a return/i))            receivedStatus = 'Requested';
 
-  // Buyer comment (item table cell or after-sale history)
+  // ── Buyer comment ─────────────────────────────────────────────────────────────
+  // Primary: table Reason column div._2TjxgpAE (Comment: ...)
+  // Fallback: history section div._7Njbp-Ie row with label "Comment"
   let comment = first.comment;
-  if (comment === '-' || !comment) {
+  if (!comment || comment === '-') {
     for (const row of document.querySelectorAll('div._7Njbp-Ie')) {
-      if (/^Comment/i.test(txt(row.querySelector('div._1yBuB1Y2')))) { comment = q('div._3pzcFMPu', row); break; }
+      if (/^Comment/i.test(txt(row.querySelector('div._1yBuB1Y2')))) {
+        comment = q('div._3pzcFMPu', row); break;
+      }
     }
   }
 
   return {
-    "Order ID":            orderId,
-    "Buyer Name":          buyerName,
-    "Return ID":           returnId,
-    "Product Title":       productTitle,
-    "Return Method":       returnMethod,
-    "Reason for Request":  reason || '-',
-    "Refund Status":       refundStatus || '-',
-    "Status Note":         statusNote,
-    "Revenue Deduction":   revenueDeduction,
-    "Received Status":     receivedStatus,
-    "Return Address":      returnAddress,
-    "Amount Requested":    amtRequested || '-',
-    "Amount Refunded":     amtRefunded || '-',
-    "Order Date":          dates.order || '-',
-    "Requested Date":      dates.requested || '-',
-    "Completed Date":      dates.completed || '-',
-    "Tracking":            tracking,
-    "Buyer Comment":       comment || '-',
-    __items: items,
-    __debug: pt.slice(0, 4000)
+    'Order ID':           orderId,
+    'Buyer Name':         buyerName,
+    'Return ID':          returnId,
+    'Product Title':      productTitle,
+    'Return Method':      returnMethod,
+    'Reason for Request': reason      || '-',
+    'Buyer Comment':      comment     || '-',
+    'Refund Status':      refundStatus || '-',
+    'Status Note':        statusNote,
+    'Revenue Deduction':  revenueDeduction,
+    'Amount Requested':   amtRequested || '-',
+    'Amount Refunded':    amtRefunded  || '-',
+    'Received Status':    receivedStatus,
+    'Return Address':     returnAddress,
+    'Tracking':           tracking,
+    'Order Date':         dates.order     || '-',
+    'Requested Date':     dates.requested || '-',
+    'Completed Date':     dates.completed || '-',
+    __items: items
   };
 }

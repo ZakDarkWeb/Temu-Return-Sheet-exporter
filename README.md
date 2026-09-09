@@ -9,6 +9,7 @@ Chrome extension (Manifest V3) that exports return / refund requests from **Temu
 - 18 columns: Order ID, Buyer Name, Return ID, Product Title, Return Method, Reason, Buyer Comment, Refund Status, Status Note, Revenue Deduction, Amount Requested / Refunded, Received Status, Return Address, Tracking, Order / Requested / Completed dates
 - Settings: choose which columns to export, pause between returns
 - History: the last 20 exports are kept locally and can be downloaded again with the current column settings
+- **v2.4:** Summary totals row at the bottom of every Excel sheet, duplicate-return detection, refreshed UI
 
 ## Install
 1. Download or clone this repo.
@@ -21,3 +22,11 @@ The background service worker reads return IDs from the list page, opens each re
 ## Notes
 - Works on every list tab (View all, In progress, Completed, Awaiting seller action).
 - Temu's CSS class names are hashed and may change with a Temu deploy; if columns come back as `-`, the selectors in `background.js` → `extractReturnDetails` need updating.
+
+## Changelog
+### v2.4
+- **Fix:** Removed `__debug` field — no longer stored per-row (saves memory)
+- **Fix:** Removed unnecessary `setInterval` polling in popup (uses storage events instead)
+- **Fix:** Duplicate return detection — same Return ID is skipped with a log warning
+- **New:** Summary row at the bottom of Excel (TOTAL count + Amount column sums)
+- **New:** Redesigned popup UI — floating cards, gradient buttons, animated progress bar
