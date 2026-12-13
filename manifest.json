@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Temu Return Exporter",
   "version": "2.4",
+  "author": "Basit",
   "permissions": [
     "activeTab",
     "scripting",
